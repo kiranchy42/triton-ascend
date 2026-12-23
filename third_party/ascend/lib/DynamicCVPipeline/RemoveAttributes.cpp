@@ -56,7 +56,7 @@ static constexpr llvm::StringLiteral kAttrsToRemove[]{
     kIterExtension,     kDepMark,
     kReorderSeed,       kInterCoreBufDowngraded,
     kSubBlock,          kMergeSmallBlockFirstRunDone,
-    kSplittedIf,        kLoopId;
+    kLoopId,
     kSplittedIf,        kLoopDepthAttr,
     kLoopRegionAttr,    kReorderSeedApplied
 };
