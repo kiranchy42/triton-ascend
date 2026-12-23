@@ -1,6 +1,23 @@
 // RUN: triton-opt --remove-ssbuf-attr %s | FileCheck %s
 
-module {
+// The block dependency graph recorded by DataDependencyAnalysis sits on the
+// module rather than on an operation inside it, so it needs a check of its
+// own. It has to go: hivmc rejects module attributes it does not recognise.
+// CHECK-NOT: ssbuffer.blockDeps
+
+// The variant search's seed and the record of the seed that was applied sit on
+// the module too, and go the same way for the same reason. The second is the
+// one worth checking: it is written late, by ReorderOpsByBlockId, specifically
+// so that something downstream can still read the seed -- which makes
+// forgetting to strip it an easy mistake and hivmc the place it shows up.
+// CHECK-NOT: ssbuffer.reorder_seed
+// CHECK-NOT: ssbuffer.reorder_seed_applied
+
+module attributes {ssbuffer.blockDeps = [
+    {producer = 1 : i32, consumer = 2 : i32, kind = "v2c"},
+    {producer = 2 : i32, consumer = 3 : i32, kind = "mem"}],
+    ssbuffer.reorder_seed = -1 : i64,
+    ssbuffer.reorder_seed_applied = 7 : i64} {
   // CHECK-LABEL: func.func @test_remove_core_type_and_block_id
   func.func @test_remove_core_type_and_block_id(%arg0: memref<1024x1024xf32>) {
     // CHECK: memref.alloc() : memref<1024x1024xf32>
@@ -57,6 +74,18 @@ module {
     } else {
       scf.yield %arg1 : tensor<128xf32>
     }
+    return
+  }
+
+  // The loop extension factors recorded by AddControlFlowCondition, which the
+  // cost model reads to undo the extension. They must not survive either.
+  // CHECK-LABEL: func.func @test_remove_iter_extension
+  func.func @test_remove_iter_extension(%lb: index, %ub: index, %st: index) {
+    // CHECK: scf.for
+    // CHECK-NOT: ssbuffer.iter_extension
+    scf.for %i = %lb to %ub step %st {
+      scf.yield
+    } {ssbuffer.iter_extension = [3 : i32, 1 : i32, 4 : i32]}
     return
   }
 }

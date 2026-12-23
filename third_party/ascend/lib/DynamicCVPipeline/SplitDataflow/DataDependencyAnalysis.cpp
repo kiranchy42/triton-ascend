@@ -1160,6 +1160,105 @@ void DataDependencyAnalysisPass::deduplicateDependencies(
   dependencies.erase(newEnd, dependencies.end());
 }
 
+void DataDependencyAnalysisPass::persistBlockDependencies(
+    DataDependencyInfo &info) {
+  OpBuilder builder(module.getContext());
+
+  llvm::SmallVector<mlir::Attribute> edges;
+  // Self-edges say nothing, and the same producer/consumer pair shows up once
+  // per dependent value, so the block-level graph is deduplicated here.
+  llvm::DenseSet<std::pair<int, int>> seen;
+
+  auto appendEdges =
+      [&](const llvm::SmallVector<DependencyInfo> &dependencies,
+          llvm::StringRef kind) {
+        for (const DependencyInfo &dep : dependencies) {
+          if (dep.producerBlockId == dep.consumerBlockId) {
+            continue;
+          }
+          if (!seen.insert({dep.producerBlockId, dep.consumerBlockId}).second) {
+            continue;
+          }
+          edges.push_back(builder.getDictionaryAttr({
+              builder.getNamedAttr(
+                  "producer", builder.getI32IntegerAttr(dep.producerBlockId)),
+              builder.getNamedAttr(
+                  "consumer", builder.getI32IntegerAttr(dep.consumerBlockId)),
+              builder.getNamedAttr("kind", builder.getStringAttr(kind)),
+          }));
+        }
+      };
+
+  appendEdges(info.getV2CDependencies(), "v2c");
+  appendEdges(info.getC2VDependencies(), "c2v");
+  appendEdges(info.getMemoryDependencies(), "mem");
+
+  if (edges.empty()) {
+    return;
+  }
+  module->setAttr(CVPipeline::kBlockDeps, builder.getArrayAttr(edges));
+  LOG_DEBUG("  Recorded " << edges.size() << " block dependency edge(s)\n");
+}
+
+void DataDependencyAnalysisPass::sortDependencies(
+    llvm::SmallVector<DependencyInfo> &dependencies, mlir::ModuleOp module) {
+  if (dependencies.size() <= 1) {
+    return;
+  }
+
+  // Step 1: Walk the entire module and assign a monotonically increasing order
+  //         to each operation, representing its position in the IR.
+  llvm::DenseMap<mlir::Operation *, unsigned> opOrder;
+  unsigned order = 0;
+  module.walk<WalkOrder::PreOrder>(
+      [&](mlir::Operation *op) { opOrder[op] = order++; });
+
+  // Step 2: Helper lambda — get the earliest user op of dep.value within the
+  //         consumer compute block.
+  auto getFirstConsumerOp =
+      [&](const DependencyInfo &dep) -> mlir::Operation * {
+    mlir::Operation *firstConsumer = nullptr;
+    unsigned firstOrder = std::numeric_limits<unsigned>::max();
+    for (auto *user : dep.value.getUsers()) {
+      auto userBlockIdOpt = CVPipeline::getOpBlockId(user);
+      if (userBlockIdOpt && *userBlockIdOpt == dep.consumerBlockId) {
+        auto it = opOrder.find(user);
+        if (it != opOrder.end() && it->second < firstOrder) {
+          firstOrder = it->second;
+          firstConsumer = user;
+        }
+      }
+    }
+    return firstConsumer;
+  };
+
+  // Step 3: Sort
+  std::sort(dependencies.begin(), dependencies.end(),
+            [&](const DependencyInfo &a, const DependencyInfo &b) {
+              // the dependency whose consumer op appears earlier comes first.
+              auto *aConsOp = getFirstConsumerOp(a);
+              auto *bConsOp = getFirstConsumerOp(b);
+              if (aConsOp && bConsOp) {
+                unsigned aConsOpOrder = opOrder.lookup(aConsOp);
+                unsigned bConsOpOrder = opOrder.lookup(bConsOp);
+                if (aConsOpOrder != bConsOpOrder) {
+                  return aConsOpOrder < bConsOpOrder;
+                }
+
+                auto *aProdOp = a.value.getDefiningOp();
+                auto *bProdOp = b.value.getDefiningOp();
+                if (aProdOp && bProdOp) {
+                  unsigned aProdOpOrder = opOrder.lookup(aProdOp);
+                  unsigned bProdOpOrder = opOrder.lookup(bProdOp);
+                  if (aProdOpOrder != bProdOpOrder) {
+                    return aProdOpOrder < bProdOpOrder;
+                  }
+                }
+              }
+              return false;
+            });
+}
+
 void DataDependencyAnalysisPass::runOnOperation() {
   LOG_DEBUG("\n--- enter DataDependencyAnalysisPass --->\n");
   module = getOperation();
@@ -1200,6 +1299,12 @@ void DataDependencyAnalysisPass::runOnOperation() {
   deduplicateDependencies(info.getMemoryDependencies());
 
   info.setValid(true);
+
+  // Step 6: Record the block-level graph on the module. This analysis is
+  // pass-local and holds raw Operation pointers that later passes invalidate
+  // by cloning, so anything downstream that wants the graph has to read it
+  // from the IR rather than from here.
+  persistBlockDependencies(info);
 
   LOG_DEBUG("DataDependencyAnalysisPass: Analysis complete.\n");
   LOG_DEBUG("  V->C dependencies: " << info.getV2CDependencies().size()
