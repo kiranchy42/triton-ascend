@@ -56,9 +56,10 @@ static constexpr llvm::StringLiteral kAttrsToRemove[]{
     kIterExtension,     kDepMark,
     kReorderSeed,       kInterCoreBufDowngraded,
     kSubBlock,          kMergeSmallBlockFirstRunDone,
-    kSplittedIf,        kLoopId};
+    kSplittedIf,        kLoopId;
     kSplittedIf,        kLoopDepthAttr,
-    kLoopRegionAttr,    kReorderSeedApplied};
+    kLoopRegionAttr,    kReorderSeedApplied
+};
 
 void RemoveSsbufAttrPass::runOnOperation() {
   auto module = getOperation();
